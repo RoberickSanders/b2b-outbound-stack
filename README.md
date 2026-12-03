@@ -35,7 +35,7 @@ private ones.
 
 ![B2B outbound stack architecture](docs/diagram.png)
 
-This is the cold-email pipeline I built and run. One plain-English brief goes in. It finds companies, removes duplicates, and fills in contact emails through a 13-step lookup that tries free sources before paid ones. It then verifies the emails and has AI write the copy. Every email has to pass an 18-point quality check before it can join a Smartlead campaign, and that campaign is only saved as a draft and can only use warmed-up mailboxes. A person launches it, and each campaign's results feed into the next one.
+This is the cold-email pipeline I built and run. One plain-English brief goes in. It finds companies, removes duplicates, and fills in contact emails through a 13-step lookup that tries free sources before paid ones. It keeps 3 to 5 decision makers at each company, verifies the emails, and has AI write the copy. Every email has to pass an 18-point quality check before it can join a Smartlead campaign. The list is split by the recipient's email provider, so Google Workspace, Microsoft 365, and everyone else each get their own draft. Unknown MX stays in the other draft instead of being guessed. A person launches it. Replies are classified on the cheap model. Positives can raise a Slack alert when you turn that on. A call list goes out with a 2-day booking target. Contacts who stay quiet for 30 to 60 days, and out-of-office replies whose return date has arrived, are queued for a fresh angle. Each campaign's results feed the next one.
 
 Diagram source: [theme-aware SVG](docs/diagram.svg), [flat SVG](docs/diagram.flat.svg), [Mermaid](docs/diagram.mmd).
 
@@ -102,6 +102,24 @@ The `/weekly-rhythm` skill is a pure operational playbook (Mon/Wed/Fri/biweekly/
 ### 8. 4-point campaign diagnostic (`/diagnose-campaign`)
 Top-down: deliverability → targeting → copy/offer → speed-to-lead. Stops at the first failed layer because layers below a failure are noise.
 
+### 9. Several decision makers per account (`tools/decision_makers.py`)
+`enrich_second_contact.py` used to stop after one extra person. The selector ranks titles (owner, operations, finance, and the rest) and keeps a configurable cap, default 5. The working range is 3 to 5. Catch-all addresses sort behind a real mailbox. The same email at two companies is kept once. Unsubscribes and bounces are dropped. Forge runs this after the quality check.
+
+### 10. Provider split (`tools/provider_campaign_split.py`)
+MX lookup, using the same host patterns as `seg_aware_sort.py`, puts each recipient in Google Workspace, Microsoft 365, or other. Unknown MX is not labeled as Google or Microsoft. Catch-all domains are withheld from the draft upload unless you opt in. Phase 8 creates one DRAFTED Smartlead campaign per provider and does not start it.
+
+### 11. Inbox rotation (`tools/inbox_rotation.py`)
+One warming spare for every sending inbox. A monthly report flags the weakest 20 percent by warmup, bounce rate, age, and reply rate. It writes a flag. It does not delete an inbox or send mail. `f autopilot --rotate` runs the same report from live mailbox data.
+
+### 12. Reply classification (`tools/reply_classify.py`)
+`reply_triage.py` still drafts the response. This classifier uses the cheap model from `llm_router.py` and these labels: positive, objection, not now, wrong person, unsubscribe, out of office. Bounces are closed and not alerted. Out-of-office replies are queued again for the return date. A Slack webhook fires only with `--alert` and a webhook set. Tests mock the model, so no key is required.
+
+### 13. Call list (`tools/call_list.py`)
+Positive replies, then the people who were emailed, exported as one CSV. `booking_target` is 2 days out (configurable). The same email appears once. Unsubscribes and bounces are left off. No dialer.
+
+### 14. Re-contact cycle (`tools/recontact_cycle.py`)
+Finds contacts last touched 30 to 60 days ago with no real reply. The window is configurable. Out-of-office holds whose date has arrived are included. Unsubscribes and bounces are not. Dry-run is the default. `--apply` sets status to queued for a fresh angle and does not change `sent_date`.
+
 ## Architecture — pipeline overview
 
 ```mermaid
@@ -116,11 +134,16 @@ flowchart TD
     D --> E[Phase 4: 13-step enrichment<br/>free → paid waterfall]
     E --> F[Phase 5: Verification<br/>MillionVerifier + BounceBan early-exit]
     F --> G[Phase 6: Quality<br/>LLM niche-fit + title red-flag filter]
-    G --> H[Phase 7: Copy generation<br/>flagship LLM + subject patterns]
+    G --> DM[Keep 3 to 5 decision makers<br/>by title or segment]
+    DM --> H[Phase 7: Copy generation<br/>flagship LLM + subject patterns]
     H --> I[Phase 8: Ship gate<br/>18-point copy gate + 10-component offer scorecard]
-    I -->|pass| J[Phase 9: DRAFTED Smartlead campaign<br/>mature-mailbox-only attach]
+    I -->|pass| P[Split by MX provider<br/>Google Workspace, Microsoft 365, other]
     I -->|fail| H
+    P --> J[Phase 9: one DRAFTED campaign per provider<br/>mature mailboxes only, never started]
     J --> K[Human review<br/>operator clicks Start in Smartlead UI]
+    K --> R[Classify replies<br/>Slack only if the webhook is enabled]
+    R --> CL[Call list CSV<br/>booking target in 2 days]
+    R --> RQ[Re-contact 30 to 60 days<br/>dry-run unless apply]
 
     style A fill:#0d1117,color:#fff,stroke:#58a6ff
     style J fill:#1a472a,color:#fff,stroke:#3fb950
@@ -176,7 +199,7 @@ Heavy work routes to flagship only when the cost premium is justified by output 
 ```mermaid
 flowchart LR
     REQ[LLM request] --> R{llm_router.py<br/>route by task type}
-    R -->|classification<br/>parsing<br/>niche-fit<br/>title red-flag| K[Cheap model]
+    R -->|classification<br/>parsing<br/>niche-fit<br/>reply labels<br/>title red-flag| K[Cheap model]
     R -->|copy generation<br/>deep research<br/>compound briefs<br/>reply drafts| O[Flagship model]
 
     style K fill:#1a472a,color:#fff,stroke:#3fb950
@@ -318,6 +341,7 @@ agency-os/
 ├── f.py                                 unified CLI dispatcher (50+ subcommands)
 ├── doctor.py                            7-category health check
 ├── llm_router.py                        cost-aware LLM routing
+├── ops_config.py                        caps, windows, and safety defaults
 ├── mailbox_helpers.py                   14-day maturity rule (code-enforced)
 ├── master_db.py                         SQLite master leads + meetings
 ├── enrichment.py                        email enrichment waterfall
@@ -336,6 +360,12 @@ agency-os/
 │   ├── copy_quality_gate.py             18-point ship gate
 │   ├── score_offer.py                   10-component offer scorecard
 │   ├── mailbox_autopilot.py             daily mailbox health watchdog
+│   ├── inbox_rotation.py                spare inboxes + weakest 20 percent flag
+│   ├── decision_makers.py               3 to 5 contacts per company
+│   ├── provider_campaign_split.py       draft campaign per email provider
+│   ├── reply_classify.py                six-way reply classify, opt-in Slack
+│   ├── call_list.py                     call list CSV, 2-day booking target
+│   ├── recontact_cycle.py               30 to 60 day fresh-angle queue
 │   ├── data_quality_check.py            pre-send audit (vertical-aware thresholds)
 │   ├── forge_enrich.py                  unified 13-step cascade
 │   └── ...                              25+ more showcase tools

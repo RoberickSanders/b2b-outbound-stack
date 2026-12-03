@@ -589,6 +589,16 @@ def run(since_days: int = 3, dry_run: bool = False, email_filter: str = None) ->
         print(f"  classification: {cat} (urgency: {classification.get('urgency')})")
         print(f"  summary: {classification.get('summary', '')[:100]}")
 
+        # Six-way label, out-of-office requeue, and unsubscribe/bounce close.
+        # Slack stays off here. Use classify-replies --alert for the webhook.
+        if not dry_run:
+            try:
+                from reply_classify import store_triage_result
+                stored = store_triage_result(reply, classification)
+                print(f"  stored: {stored['category']} action={stored['action']}")
+            except Exception as exc:
+                print(f"  reply store skipped: {exc}")
+
         # 2. Skip categories that don't need a reply
         if cat in ("unsubscribe", "oof", "not_interested"):
             print(f"  → skipping (category={cat}, no reply needed)")

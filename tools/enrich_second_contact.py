@@ -82,6 +82,10 @@ def main():
     ap.add_argument("--all-clients", action="store_true")
     ap.add_argument("--min-score", type=int, default=7, help="minimum quality score to attempt (default 7)")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--cap", type=int, default=0,
+                    help="Total decision makers to aim for at the company, including the one on file. "
+                         "0 uses FORGE_DM_CAP (default 5). Working range is 3 to 5.")
+    ap.add_argument("--segment", default="", help="Prefer owner, operations, or finance titles.")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -154,28 +158,21 @@ def main():
         print("  no candidates for second contact")
         return
 
-    # Complementary roles — find someone DIFFERENT from existing contact
-    ROLE_COMPLEMENTS = {
-        "owner": ["director of operations", "general manager", "office manager", "VP"],
-        "president": ["director of operations", "VP of sales", "general manager"],
-        "ceo": ["COO", "VP of operations", "director", "general manager"],
-        "founder": ["director", "operations manager", "general manager"],
-        "director": ["owner", "president", "manager"],
-        "vp": ["director", "manager", "owner"],
-    }
+    # Role list lives with the multi-contact selector so both tools stay in sync.
+    from decision_makers import complement_titles, select_decision_makers, title_score
+    from ops_config import resolve_cap, dm_cap as default_dm_cap
+    target_cap = resolve_cap(args.cap) if args.cap else default_dm_cap()
+    segment = args.segment or None
 
     added = 0
     searched = 0
     for domain, existing in candidates.items():
         existing_title = (existing["title"] or "").lower()
         existing_name = f"{existing['first_name']} {existing['last_name']}"
-
-        # Determine what role to search for
-        search_roles = ["director", "manager", "operations"]
-        for role_key, complements in ROLE_COMPLEMENTS.items():
-            if role_key in existing_title:
-                search_roles = complements[:2]
-                break
+        search_roles = complement_titles(existing_title)
+        slots = max(target_cap - 1, 0)
+        if slots == 0:
+            continue
 
         # Try Blitz employee finder FIRST (FREE) before Serper (paid)
         company = existing["company"]
@@ -196,34 +193,53 @@ def main():
                                                 "seniority": ["owner", "founder", "c_suite", "director", "manager"]},
                                           headers=bh, timeout=30)
                         if emp.status_code == 200:
+                            candidates = []
                             for p in emp.json().get("results", []):
                                 p_name = f"{p.get('first_name','')} {p.get('last_name','')}".strip()
                                 if p_name.lower() == existing_name.lower():
-                                    continue  # skip the same person
-                                p_email = p.get("email", "")
-                                if not p_email:
-                                    p_li = p.get("linkedin_url", "")
-                                    if p_li:
-                                        er = requests.post("https://api.blitz-api.ai/v2/enrichment/email",
-                                                          json={"person_linkedin_url": p_li}, headers=bh, timeout=15)
-                                        if er.status_code == 200:
-                                            p_email = er.json().get("email", "")
-                                if p_email and p_email.lower() not in {existing["email"].lower()}:
-                                    fn = p.get("first_name", "")
-                                    ln = p.get("last_name", "")
-                                    title2 = p.get("title", "")
-                                    # Verify and add
-                                    if verify_email_mv(p_email, MV_KEY):
-                                        if not cur.execute("SELECT id FROM leads WHERE LOWER(email)=?", (p_email.lower(),)).fetchone():
-                                            cur.execute("""INSERT INTO leads (email,first_name,last_name,company,title,domain,
-                                                           city,state,source,niche,client,verified,mv_result,status,date_added,date_updated)
-                                                           VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'ok','new',datetime('now'),datetime('now'))""",
-                                                        (p_email, fn, ln, company, title2, domain,
-                                                         "", "", "blitz_employee_finder", existing["niche"], existing["client"]))
-                                            added += 1
-                                            blitz_found = True
-                                            print(f"  ✓ {company[:30]:<30} +{fn} {ln} ({title2}) → {p_email} [Blitz FREE]", flush=True)
-                                            break
+                                    continue
+                                title2 = p.get("title", "") or ""
+                                if title_score(title2)[0] <= 0:
+                                    continue
+                                candidates.append({
+                                    "first_name": p.get("first_name", ""),
+                                    "last_name": p.get("last_name", ""),
+                                    "title": title2,
+                                    "email": p.get("email") or "",
+                                    "company": company,
+                                    "domain": domain,
+                                    "linkedin_url": p.get("linkedin_url") or "",
+                                })
+                            ranked, _report = select_decision_makers(
+                                candidates, cap=len(candidates) or 1, segment=segment,
+                            )
+                            filled = 0
+                            for person in ranked:
+                                if filled >= slots:
+                                    break
+                                p_email = (person.get("email") or "").lower()
+                                if not p_email and person.get("linkedin_url"):
+                                    er = requests.post("https://api.blitz-api.ai/v2/enrichment/email",
+                                                      json={"person_linkedin_url": person["linkedin_url"]},
+                                                      headers=bh, timeout=15)
+                                    if er.status_code == 200:
+                                        p_email = (er.json().get("email") or "").lower()
+                                if not p_email or p_email == (existing["email"] or "").lower():
+                                    continue
+                                fn = person.get("first_name", "")
+                                ln = person.get("last_name", "")
+                                title2 = person.get("title", "")
+                                if verify_email_mv(p_email, MV_KEY):
+                                    if not cur.execute("SELECT id FROM leads WHERE LOWER(email)=?", (p_email,)).fetchone():
+                                        cur.execute("""INSERT INTO leads (email,first_name,last_name,company,title,domain,
+                                                       city,state,source,niche,client,verified,mv_result,status,date_added,date_updated)
+                                                       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'ok','new',datetime('now'),datetime('now'))""",
+                                                    (p_email, fn, ln, company, title2, domain,
+                                                     "", "", "blitz_employee_finder", existing["niche"], existing["client"]))
+                                        added += 1
+                                        filled += 1
+                                        blitz_found = True
+                                        print(f"  ✓ {company[:30]:<30} +{fn} {ln} ({title2}) → {p_email} [Blitz FREE]", flush=True)
             except Exception:
                 pass
 

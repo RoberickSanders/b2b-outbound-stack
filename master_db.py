@@ -96,20 +96,200 @@ CREATE TABLE IF NOT EXISTS ingestion_log (
 # DB HELPERS
 # ==============================================================================
 
-def get_conn():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+# Columns added after the original schema. init and get_conn both migrate.
+LEAD_EXTRA_COLUMNS = (
+    ("segment", "TEXT"),
+    ("dm_rank", "INTEGER"),
+    ("email_provider", "TEXT"),
+    ("mx_status", "TEXT"),
+    ("catch_all", "INTEGER DEFAULT 0"),
+    ("draft_campaign", "TEXT"),
+    ("reply_category", "TEXT"),
+    ("last_touch", "TEXT"),
+    ("requeue_on", "TEXT"),
+    ("booking_target", "TEXT"),
+)
+
+OPS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    category TEXT,
+    summary TEXT,
+    campaign TEXT,
+    received_at TEXT,
+    slack_posted INTEGER DEFAULT 0,
+    requeue_on TEXT,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mailbox_pool (
+    email TEXT PRIMARY KEY,
+    role TEXT,
+    health_score REAL,
+    flagged INTEGER DEFAULT 0,
+    spare_for TEXT,
+    report_month TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS draft_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'DRAFTED',
+    lead_count INTEGER,
+    client TEXT,
+    created_at TEXT
+);
+"""
+
+LEAD_UPDATE_FIELDS = {
+    "segment", "dm_rank", "email_provider", "mx_status", "catch_all",
+    "draft_campaign", "reply_category", "last_touch", "requeue_on",
+    "booking_target", "status", "notes",
+}
+_CLOSED_LEAD_STATUSES = {"unsubscribed", "bounced"}
+
+
+def connect(path=None):
+    """Open a lead DB and make sure ops columns and tables exist."""
+    path = path or DB_PATH
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    ensure_schema(conn)
     return conn
+
+
+def get_conn():
+    return connect(DB_PATH)
+
+
+def ensure_schema(conn):
+    """Create the base tables and add ops columns on databases that predate them.
+
+    Safe to call more than once. Does not rewrite sent_date.
+    """
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    have = {row[1] for row in conn.execute("PRAGMA table_info(leads)")}
+    for name, decl in LEAD_EXTRA_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE leads ADD COLUMN {name} {decl}")
+    conn.executescript(OPS_SCHEMA)
+    conn.commit()
 
 
 def init_db():
     conn = get_conn()
-    conn.execute("PRAGMA journal_mode=WAL")  # doctor.py expects WAL
-    conn.executescript(SCHEMA)
-    conn.commit()
     conn.close()
     print(f"✓ Database initialized at {DB_PATH}")
+
+
+def update_lead_fields(conn, email, fields, protect_closed=False):
+    """Update ops columns on one lead. sent_date is not a writable field."""
+    email = (email or "").strip().lower()
+    if not email or not fields:
+        return 0
+    current = conn.execute(
+        "SELECT status FROM leads WHERE LOWER(email)=?",
+        (email,),
+    ).fetchone()
+    if current is None:
+        return 0
+    if protect_closed and (current["status"] or "").lower() in _CLOSED_LEAD_STATUSES:
+        fields = {
+            key: value for key, value in fields.items()
+            if key not in {"status", "requeue_on"}
+        }
+    sets = []
+    values = []
+    for key, value in fields.items():
+        if key == "sent_date" or key not in LEAD_UPDATE_FIELDS:
+            continue
+        sets.append(f"{key}=?")
+        values.append(value)
+    if not sets:
+        return 0
+    sets.append("date_updated=?")
+    values.append(_now())
+    values.append(email)
+    cur = conn.execute(
+        f"UPDATE leads SET {', '.join(sets)} WHERE LOWER(email)=?",
+        values,
+    )
+    return cur.rowcount
+
+
+def sync_contact_ops(conn, contacts):
+    """Stamp rank, segment, provider, and catch-all onto leads that already exist."""
+    ensure_schema(conn)
+    updated = 0
+    for contact in contacts or []:
+        email = (contact.get("email") or "").strip().lower()
+        if not email:
+            continue
+        fields = {}
+        if contact.get("segment"):
+            fields["segment"] = contact.get("segment")
+        if contact.get("dm_rank") not in (None, ""):
+            fields["dm_rank"] = contact.get("dm_rank")
+        if contact.get("email_provider"):
+            fields["email_provider"] = contact.get("email_provider")
+        if contact.get("mx_status"):
+            fields["mx_status"] = contact.get("mx_status")
+        if "catch_all" in contact and contact.get("catch_all") not in (None, ""):
+            flag = contact.get("catch_all")
+            fields["catch_all"] = 1 if flag in (1, True, "1", "true", "yes") else 0
+        if contact.get("draft_campaign"):
+            fields["draft_campaign"] = contact.get("draft_campaign")
+        if fields:
+            updated += update_lead_fields(conn, email, fields)
+    return updated
+
+
+def insert_reply(conn, email, category, summary, campaign, requeue_on, slack_posted):
+    ensure_schema(conn)
+    conn.execute(
+        """INSERT INTO replies
+           (email, category, summary, campaign, received_at, slack_posted, requeue_on, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            (email or "").lower(),
+            category,
+            summary or "",
+            campaign or "",
+            _now(),
+            int(slack_posted or 0),
+            requeue_on,
+            _now(),
+        ),
+    )
+
+
+def record_draft_campaigns(conn, plans, client=""):
+    """Store draft campaign names. Refuses anything that is not DRAFTED."""
+    ensure_schema(conn)
+    now = _now()
+    for plan in plans or []:
+        if plan.get("status") != "DRAFTED":
+            raise RuntimeError("refusing to store a campaign that is not DRAFTED")
+        conn.execute(
+            """INSERT INTO draft_campaigns
+               (name, provider, status, lead_count, client, created_at)
+               VALUES (?, ?, 'DRAFTED', ?, ?, ?)""",
+            (
+                plan.get("name"),
+                plan.get("provider"),
+                plan.get("lead_count") if plan.get("lead_count") is not None else len(plan.get("leads") or []),
+                client,
+                now,
+            ),
+        )
+    conn.commit()
 
 
 def _now():
