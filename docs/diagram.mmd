@@ -1,13 +1,18 @@
 flowchart TD
   A["Campaign brief in plain English<br/>client, niche, target, location"] --> B["Find target companies<br/>keyword search, lookalikes,<br/>directories, Google Maps"]
   B --> C["Remove duplicates<br/>against the master lead database"]
-  C --> D["Find the decision-maker's email<br/>13-step cascade, free sources first"]
-  D --> E["Verify every email<br/>drop likely bounces"]
+  C --> D["Keep 3 to 5 decision makers<br/>13-step cascade, free sources first"]
+  D --> E["Verify every email<br/>drop bounces and unsubscribes"]
   E --> F["Quality filter<br/>AI niche-fit + job-title check"]
   F --> G["AI writes the cold emails"]
   G --> H{"18-point copy check<br/>+ offer scorecard"}
   H -- "Fail" --> G
-  H -- "Pass" --> I["Draft campaign in Smartlead<br/>only warmed-up mailboxes attached"]
-  I --> J["Human reviews<br/>and clicks Start"]
+  H -- "Pass" --> P["Split by email provider<br/>Google Workspace, Microsoft 365, other<br/>unknown MX stays unknown"]
+  P --> I["Draft one Smartlead campaign per provider<br/>warmed mailboxes only, never auto-started"]
+  I --> J["Human reviews and clicks Start"]
+  J --> R["Classify replies on the cheap model<br/>Slack alert for positives is opt-in"]
+  R --> L["Call list CSV<br/>booking target in 2 days"]
+  R --> Q["Re-contact quiet contacts, 30 to 60 days<br/>plus out-of-office replies whose date arrived"]
   J --> K["Learn from results<br/>which industries and titles booked meetings"]
   K -.-> A
+  Q -.-> A

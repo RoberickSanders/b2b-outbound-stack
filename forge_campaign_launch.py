@@ -213,10 +213,14 @@ def _valid_leads_from_csv(csv_path):
                 "company_name": (row.get("company") or row.get("company_name") or "").strip(),
             }
             cf = {}
-            for k in ("title", "phone", "domain", "city", "state"):
+            for k in ("title", "phone", "domain", "city", "state", "catch_all",
+                      "status", "mv_result", "mx_provider", "mx_type"):
                 v = row.get(k)
-                if v:
+                if v not in (None, ""):
                     cf[k] = v
+            # The smartlead export stores the domain in "website".
+            if "domain" not in cf and row.get("website"):
+                cf["domain"] = row.get("website")
             if cf:
                 entry["custom_fields"] = cf
             out.append(entry)
@@ -299,55 +303,121 @@ def launch_campaign(intent, outdir, skip=False):
         return result
     print(f"  [launch] valid leads for upload: {len(leads)}")
 
-    # ---- Step 4: create campaign ----
-    code, body = _sl("POST", "/campaigns/create", {"name": name})
-    if code not in (200, 201):
-        result["error"] = f"create_fail_{code}: {str(body)[:200]}"
+    # ---- Step 4: one DRAFT campaign per email provider. Never START. ----
+    from provider_campaign_split import build_plans, live_mx_lookup
+    split_rows = []
+    for lead in leads:
+        cf = lead.get("custom_fields") or {}
+        split_rows.append({
+            "email": lead.get("email"),
+            "first_name": lead.get("first_name"),
+            "last_name": lead.get("last_name"),
+            "company": lead.get("company_name"),
+            "domain": cf.get("domain") or "",
+            "title": cf.get("title") or "",
+            "catch_all": cf.get("catch_all"),
+            "status": cf.get("status"),
+            "mv_result": cf.get("mv_result"),
+            "mx_provider": cf.get("mx_provider") or cf.get("mx_type") or "",
+            "_upload": lead,
+        })
+    mx_cache = {}
+    grouped = build_plans(
+        split_rows,
+        client=persona["display"],
+        target=niche_display,
+        lookup=lambda domain: live_mx_lookup(domain, mx_cache),
+    )
+    plans = [plan for plan in grouped["plans"] if plan.get("leads")]
+    print(f"  [launch] provider drafts: {len(plans)} "
+          f"(catch-all withheld {len(grouped['withheld_catch_all'])}, "
+          f"excluded {len(grouped['withheld_excluded'])}, "
+          f"no mx {len(grouped['withheld_no_mx'])}, "
+          f"unknown mx {grouped['unknown_mx']})")
+    if not plans:
+        result["error"] = "zero_leads_after_provider_split"
         return result
-    cid = (body.get("id") or body.get("campaign_id") or (body.get("data") or {}).get("id")) if isinstance(body, dict) else None
-    if not cid:
-        result["error"] = f"no_cid_in_response: {body}"
-        return result
-    result["campaign_id"] = cid
-    print(f"  [launch] created campaign {cid}")
+    for plan in plans:
+        if plan.get("status") != "DRAFTED":
+            result["error"] = "refusing non-draft campaign"
+            return result
 
-    # ---- Step 5: save sequence ----
-    code, _ = _sl("POST", f"/campaigns/{cid}/sequences", seq)
-    if code not in (200, 201):
-        result["error"] = f"save_sequence_fail_{code}"
-        return result
-
-    # ---- Step 6: upload leads (chunks of 100) ----
-    uploaded = 0
-    for i in range(0, len(leads), 100):
-        chunk = leads[i:i+100]
-        code, body = _sl("POST", f"/campaigns/{cid}/leads", {"lead_list": chunk})
-        if code in (200, 201):
-            up = body.get("upload_count", len(chunk)) if isinstance(body, dict) else len(chunk)
-            uploaded += up if isinstance(up, int) else 0
-    result["leads_uploaded"] = uploaded
-    print(f"  [launch] uploaded {uploaded} leads")
-
-    # ---- Step 7: find + attach FREE mailboxes ----
     free = _find_free_mailboxes(client, rep_threshold=95)
-    attach_n = max(1, min(3, math.ceil(uploaded / 50)))
-    to_attach = [m["id"] for m in free[:attach_n]]
-    if to_attach:
-        code, _ = _sl("POST", f"/campaigns/{cid}/email-accounts",
-                      {"email_account_ids": to_attach})
-        if code in (200, 201):
-            result["mailboxes_attached"] = len(to_attach)
-            print(f"  [launch] attached {len(to_attach)} free mailboxes")
+    free_ids = [m["id"] for m in free]
+    cursor = 0
+    uploaded_total = 0
+    attached_total = 0
+    created = []
+    for plan in plans:
+        code, body = _sl("POST", "/campaigns/create", {"name": plan["name"]})
+        if code not in (200, 201):
+            result["error"] = f"create_fail_{code}: {str(body)[:200]}"
+            return result
+        cid = (body.get("id") or body.get("campaign_id") or (body.get("data") or {}).get("id")) if isinstance(body, dict) else None
+        if not cid:
+            result["error"] = f"no_cid_in_response: {body}"
+            return result
+        print(f"  [launch] DRAFT {cid} {plan['name']}")
+        code, _ = _sl("POST", f"/campaigns/{cid}/sequences", seq)
+        if code not in (200, 201):
+            result["error"] = f"save_sequence_fail_{code}"
+            return result
+        upload_rows = []
+        for lead in plan["leads"]:
+            upload_rows.append(lead.get("_upload") or {
+                "email": lead.get("email"),
+                "first_name": lead.get("first_name"),
+                "last_name": lead.get("last_name") or "",
+                "company_name": lead.get("company") or "",
+            })
+        uploaded = 0
+        for i in range(0, len(upload_rows), 100):
+            chunk = upload_rows[i:i + 100]
+            code, body = _sl("POST", f"/campaigns/{cid}/leads", {"lead_list": chunk})
+            if code in (200, 201):
+                up = body.get("upload_count", len(chunk)) if isinstance(body, dict) else len(chunk)
+                uploaded += up if isinstance(up, int) else 0
+        uploaded_total += uploaded
+        attach_n = max(1, min(3, math.ceil(max(uploaded, 1) / 50)))
+        take = free_ids[cursor:cursor + attach_n]
+        cursor += len(take)
+        attached = 0
+        if take:
+            code, _ = _sl("POST", f"/campaigns/{cid}/email-accounts", {"email_account_ids": take})
+            if code in (200, 201):
+                attached = len(take)
+            else:
+                print(f"  [launch] WARN mailbox attach HTTP {code} on {cid}")
         else:
-            print(f"  [launch] WARN mailbox attach HTTP {code}")
-    else:
-        print(f"  [launch] WARN no free mailboxes for {client}")
+            print(f"  [launch] WARN no free mailboxes left for {plan['provider']}")
+        attached_total += attached
+        # STOP. Do not post a status change. The operator starts the draft.
+        code, camp = _sl("GET", f"/campaigns/{cid}")
+        status = camp.get("status") if code == 200 and isinstance(camp, dict) else "DRAFTED"
+        created.append({
+            "campaign_id": cid,
+            "name": plan["name"],
+            "provider": plan["provider"],
+            "leads_uploaded": uploaded,
+            "mailboxes_attached": attached,
+            "status": status,
+        })
+        print(f"  [launch] {plan['provider']}: {uploaded} leads, {attached} mailboxes, status={status}")
 
-    # ---- Step 8: STOP. Do not touch status. Report final. ----
-    code, camp = _sl("GET", f"/campaigns/{cid}")
-    if code == 200 and isinstance(camp, dict):
-        result["status"] = camp.get("status")
+    try:
+        from master_db import connect, record_draft_campaigns
+        db = connect()
+        record_draft_campaigns(db, plans, client=client)
+        db.close()
+    except Exception as exc:
+        print(f"  [launch] draft log skipped: {exc}")
 
-    print(f"  [launch] DONE: {cid} | {uploaded} leads | "
-          f"{result['mailboxes_attached']} mailboxes | status={result['status']}")
+    result["campaigns"] = created
+    result["campaign_id"] = created[0]["campaign_id"]
+    result["name"] = ", ".join(item["name"] for item in created)
+    result["leads_uploaded"] = uploaded_total
+    result["mailboxes_attached"] = attached_total
+    result["status"] = created[0]["status"]
+    print(f"  [launch] DONE: {len(created)} drafts | {uploaded_total} leads | "
+          f"{attached_total} mailboxes | no start sent")
     return result

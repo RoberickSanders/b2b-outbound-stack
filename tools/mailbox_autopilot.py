@@ -311,8 +311,51 @@ def send_alert(message: str, severity: str = "info") -> None:
     _send_pushover(message, title, priority)
 
 
+def _rotation_pass() -> dict:
+    """Monthly spare check. Flags only. Never deletes a mailbox or sends mail."""
+    from inbox_rotation import report_from_accounts
+    accounts = []
+    offset = 0
+    while True:
+        page = sl_get("/email-accounts/", {"limit": 100, "offset": offset})
+        if not isinstance(page, list) or not page:
+            break
+        accounts.extend(page)
+        if len(page) < 100:
+            break
+        offset += 100
+    assigned = None
+    try:
+        from mailbox_helpers import fetch_assigned_mailbox_ids
+        assigned = fetch_assigned_mailbox_ids()
+    except Exception:
+        assigned = None
+    report = report_from_accounts(accounts, assigned_ids=assigned)
+    log_event({
+        "type": "inbox_rotation",
+        "deletes": 0,
+        "sends": 0,
+        "sending_count": report["sending_count"],
+        "warming_count": report["warming_count"],
+        "shortfall": report["shortfall"],
+        "flagged": [row["email"] for row in report["flagged"]],
+    })
+    print(
+        f"  inbox rotation: sending={report['sending_count']} "
+        f"warming={report['warming_count']} shortfall={report['shortfall']} "
+        f"flagged={len(report['flagged'])} deletes=0 sends=0"
+    )
+    return {
+        "flagged": len(report["flagged"]),
+        "shortfall": report["shortfall"],
+        "deletes": 0,
+        "sends": 0,
+        "unassigned": len(report["unassigned"]),
+    }
+
+
 def run(thresholds: dict, dry_run: bool = False, no_pause: bool = False,
-        client_filter: str = None, verbose: bool = False) -> dict:
+        client_filter: str = None, verbose: bool = False, rotate: bool = False) -> dict:
     """Main orchestration. Returns summary dict."""
     if not SMARTLEAD_KEY:
         sys.exit("ERROR: SMARTLEAD_API_KEY not set in .env")
@@ -454,6 +497,12 @@ def run(thresholds: dict, dry_run: bool = False, no_pause: bool = False,
             })
 
     save_state(state)
+    if rotate:
+        try:
+            summary["inbox_rotation"] = _rotation_pass()
+        except Exception as exc:
+            summary["inbox_rotation"] = {"error": str(exc), "deletes": 0, "sends": 0}
+            print(f"  inbox rotation skipped: {exc}")
     summary["completed_at"] = datetime.now(timezone.utc).isoformat()
     log_event({"type": "run_complete", **{k: v for k, v in summary.items() if k != "actions"}})
     return summary
@@ -470,6 +519,9 @@ def main():
         "NEVER pauses campaigns automatically unless --auto-pause is passed explicitly."
     ))
     ap.add_argument("--dry-run", action="store_true", help="show what would happen without changing anything")
+    ap.add_argument("--rotate", action="store_true",
+                    help="Also run the monthly inbox rotation report. Flags the weakest "
+                         "20 percent and checks spare coverage. Never deletes or sends.")
     ap.add_argument("--auto-pause", action="store_true",
                     help="EXPLICITLY opt in to auto-pausing campaigns on critical violations. "
                          "Without this flag, autopilot only ALERTS and the operator pauses manually.")
@@ -508,7 +560,7 @@ def main():
     print()
 
     summary = run(thresholds, dry_run=args.dry_run, no_pause=alert_only,
-                  client_filter=args.client, verbose=args.verbose)
+                  client_filter=args.client, verbose=args.verbose, rotate=args.rotate)
 
     print(f"\n{'='*70}")
     print(f"SUMMARY")

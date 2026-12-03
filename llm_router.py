@@ -85,6 +85,7 @@ def get_light_client():
       - Title red-flag filter
       - Keyword generation
       - Second contact finder prompts
+      - Reply classification (positive, objection, not now, wrong person, unsubscribe, out of office)
 
     Returns:
       (Anthropic client, model_name: str)

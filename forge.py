@@ -918,6 +918,26 @@ No markdown, no explanation."""
 # PHASE 3: ENRICH
 # ============================================================================
 
+def _dm_settings(args):
+    """Cap and optional segment for multi-contact selection."""
+    from ops_config import dm_cap, resolve_cap
+    raw = getattr(args, "dm_cap", 0) or 0
+    cap = resolve_cap(raw) if raw else dm_cap()
+    segment = (getattr(args, "dm_segment", "") or "").strip() or None
+    return cap, segment
+
+
+def _apply_decision_makers(contacts, args):
+    """Rank contacts by title and keep the cap at each company."""
+    from decision_makers import select_decision_makers
+    cap, segment = _dm_settings(args)
+    kept, report = select_decision_makers(contacts, cap=cap, segment=segment)
+    print(f"\n  [5c] Decision makers: kept {report['kept']} of {len(contacts)} "
+          f"(cap {report['cap']} per company, excluded {report['excluded']}, "
+          f"duplicates {report['duplicates']})")
+    return kept
+
+
 def enrich(companies, intent, cache, args):
     """Find decision makers + verified emails at each company."""
     routing = intent["routing"]
@@ -936,7 +956,7 @@ def enrich(companies, intent, cache, args):
         cfg = V2Config(
             client_name=niche,
             target=intent["target"],
-            max_contacts_per_company=2,
+            max_contacts_per_company=_dm_settings(args)[0],
             blitz_workers=workers,
             use_master=True,
             output_dir=intent["output_dir"],
@@ -971,27 +991,37 @@ def enrich(companies, intent, cache, args):
         all_contacts.extend(forge_contacts)
         print(f"      → {len(forge_contacts)} contacts")
 
-    # Step C: Second contact at high-quality companies (FREE via Blitz)
-    single_domain = {}
+    # Step C: more decision makers, up to the cap, when a company is still short.
+    # Only runs with a Blitz key. Title rank decides who we spend an email lookup on.
+    cap, segment = _dm_settings(args)
+    by_domain = {}
     for c in all_contacts:
         d = (c.get("domain") or "").lower()
         if d:
-            single_domain.setdefault(d, []).append(c)
+            by_domain.setdefault(d, []).append(c)
 
-    high_quality_singles = {d: cs[0] for d, cs in single_domain.items()
-                           if len(cs) == 1 and cs[0].get("first_name") and cs[0].get("email")
-                           and "info@" not in cs[0]["email"]}
+    need_more = {}
+    for domain, group in by_domain.items():
+        named = [c for c in group if c.get("first_name") and c.get("email") and "info@" not in c["email"]]
+        if named and len(group) < cap:
+            need_more[domain] = group
 
-    if high_quality_singles and os.environ.get("BLITZ_API_KEY"):
+    if need_more and os.environ.get("BLITZ_API_KEY"):
         import requests as _req
+        from decision_makers import select_decision_makers, title_score
         _bh = {"x-api-key": os.environ["BLITZ_API_KEY"], "Content-Type": "application/json"}
-        second_found = 0
-        print(f"\n  [3c] Second contact finder ({len(high_quality_singles)} candidates)...", flush=True)
+        extra_found = 0
+        print(f"\n  [3c] Decision makers ({len(need_more)} companies, cap {cap})...", flush=True)
 
-        for domain, existing in list(high_quality_singles.items())[:100]:  # cap at 100
-            existing_name = f"{existing.get('first_name','')} {existing.get('last_name','')}".lower()
+        for domain, existing_list in list(need_more.items())[:100]:
+            slots = cap - len(existing_list)
+            if slots <= 0:
+                continue
+            known_names = {
+                f"{c.get('first_name','')} {c.get('last_name','')}".strip().lower()
+                for c in existing_list
+            }
             try:
-                # Get company LinkedIn
                 d2l = _req.post("https://api.blitz-api.ai/v2/enrichment/domain-to-linkedin",
                                json={"domain": domain}, headers=_bh, timeout=15)
                 if d2l.status_code != 200 or not d2l.json().get("found"):
@@ -999,56 +1029,72 @@ def enrich(companies, intent, cache, args):
                 li_url = d2l.json().get("company_linkedin_url")
                 if not li_url:
                     continue
-
-                # Find employees
                 emp = _req.post("https://api.blitz-api.ai/v2/search/employee-finder",
                                json={"company_linkedin_url": li_url, "limit": 10},
                                headers=_bh, timeout=30)
                 if emp.status_code != 200:
                     continue
-
-                dm_titles = ["owner","founder","president","ceo","director","vp","vice president","partner","manager"]
-                for p in emp.json().get("results", []):
-                    p_name = f"{p.get('first_name','')} {p.get('last_name','')}".lower()
-                    if p_name == existing_name:
+                candidates = []
+                for person in emp.json().get("results", []):
+                    name = f"{person.get('first_name','')} {person.get('last_name','')}".strip().lower()
+                    if not name or name in known_names:
                         continue
-                    # Check title
                     title = ""
-                    for exp in p.get("experiences", []):
+                    for exp in person.get("experiences", []) or []:
                         if exp.get("is_current"):
-                            title = (exp.get("title") or "").lower()
+                            title = exp.get("title") or ""
                             break
-                    if not any(t in title or t in (p.get("headline") or "").lower() for t in dm_titles):
+                    if not title:
+                        title = person.get("headline") or person.get("title") or ""
+                    if title_score(title)[0] <= 0:
                         continue
-                    # Get email
-                    p_li = p.get("linkedin_url", "")
-                    if not p_li:
-                        continue
-                    er = _req.post("https://api.blitz-api.ai/v2/enrichment/email",
-                                  json={"person_linkedin_url": p_li}, headers=_bh, timeout=15)
-                    if er.status_code != 200:
-                        continue
-                    p_email = er.json().get("email", "")
-                    if p_email and p_email.lower() not in known_emails:
-                        all_contacts.append(_normalize_contact({
-                            "email": p_email,
-                            "first_name": p.get("first_name", ""),
-                            "last_name": p.get("last_name", ""),
-                            "company": existing.get("company", ""),
-                            "domain": domain,
-                            "title": title,
-                            "city": existing.get("city", ""),
-                            "state": existing.get("state", ""),
-                            "source": "blitz_second_contact",
-                            "verified": False,
-                        }))
-                        known_emails.add(p_email.lower())
-                        second_found += 1
+                    candidates.append({
+                        "first_name": person.get("first_name", ""),
+                        "last_name": person.get("last_name", ""),
+                        "title": title,
+                        "email": person.get("email") or "",
+                        "company": existing_list[0].get("company", ""),
+                        "domain": domain,
+                        "linkedin_url": person.get("linkedin_url") or "",
+                        "_person": person,
+                    })
+                ranked, _report = select_decision_makers(candidates, cap=len(candidates) or 1, segment=segment)
+                filled = 0
+                for chosen in ranked:
+                    if filled >= slots:
                         break
+                    p_email = (chosen.get("email") or "").lower()
+                    if not p_email:
+                        p_li = chosen.get("linkedin_url") or ""
+                        if not p_li:
+                            continue
+                        er = _req.post("https://api.blitz-api.ai/v2/enrichment/email",
+                                      json={"person_linkedin_url": p_li}, headers=_bh, timeout=15)
+                        if er.status_code != 200:
+                            continue
+                        p_email = (er.json().get("email") or "").lower()
+                    if not p_email or p_email in known_emails:
+                        continue
+                    anchor = existing_list[0]
+                    all_contacts.append(_normalize_contact({
+                        "email": p_email,
+                        "first_name": chosen.get("first_name", ""),
+                        "last_name": chosen.get("last_name", ""),
+                        "company": anchor.get("company", ""),
+                        "domain": domain,
+                        "title": chosen.get("title", ""),
+                        "city": anchor.get("city", ""),
+                        "state": anchor.get("state", ""),
+                        "source": "blitz_decision_maker",
+                        "verified": False,
+                    }))
+                    known_emails.add(p_email)
+                    filled += 1
+                    extra_found += 1
             except Exception:
                 pass
 
-        print(f"      → +{second_found} second contacts found")
+        print(f"      → +{extra_found} additional decision makers")
 
     return all_contacts
 
@@ -1071,6 +1117,10 @@ def _normalize_contact(c):
         "mv_result": c.get("mv_result", ""),
         "catch_all": c.get("catch_all", False),
         "tier": c.get("tier", 0),
+        "mx_type": c.get("mx_type", ""),
+        "status": c.get("status", ""),
+        "segment": c.get("segment", ""),
+        "dm_rank": c.get("dm_rank", ""),
     }
 
 
@@ -1115,6 +1165,8 @@ def _run_forge_cascade(companies, niche, known_emails, workers, allow_nameless=F
                                  allow_nameless=allow_nameless,
                                  niche=niche)
         if result:
+            if isinstance(result, dict):
+                result.setdefault("mx_type", mx_type)
             with results_lock:
                 results.append(result)
 
@@ -1148,6 +1200,8 @@ def _run_forge_cascade(companies, niche, known_emails, workers, allow_nameless=F
             "source": f"forge_{r.get('source', 'unknown')}",
             "verified": True,  # forge_enrich verifies inline
             "mv_result": "ok",
+            "mx_type": r.get("mx_type") or "",
+            "catch_all": r.get("catch_all", False),
         }))
     return contacts
 
@@ -1161,10 +1215,13 @@ def clean_and_verify(contacts, intent, cache, args):
     if not contacts:
         return []
 
+    # The title selector after quality applies the real 3-to-5 cap. This ceiling
+    # only stops a single company from flooding verification output.
+    from ops_config import DM_CAP_MAX
     cfg = V2Config(
         client_name=intent.get("niche", ""),
         target=intent["target"],
-        max_contacts_per_company=2,
+        max_contacts_per_company=DM_CAP_MAX,
         double_verify=not args.no_bb,
         output_dir=intent["output_dir"],
         allow_nameless=getattr(args, "allow_nameless", False),
@@ -1223,16 +1280,18 @@ def clean_and_verify(contacts, intent, cache, args):
     # 4c: Post-clean — strict title priority, max contacts per company
     #     Local routing skips post_clean (no tier data from Serper Maps contacts)
     if routing == "local":
-        # For local: just cap at max_contacts_per_company by domain
+        from decision_makers import select_decision_makers
+        cap, segment = _dm_settings(args)
         by_domain = {}
         for c in cleaned:
             d = (c.get("domain") or c.get("company") or "unknown").lower()
             by_domain.setdefault(d, []).append(c)
         final = []
-        for d, group in by_domain.items():
-            final.extend(group[:cfg.max_contacts_per_company])
+        for group in by_domain.values():
+            kept, _report = select_decision_makers(group, cap=cap, segment=segment)
+            final.extend(kept)
         dropped = len(cleaned) - len(final)
-        print(f"  [4c] Post-clean (local: max {cfg.max_contacts_per_company}/company)...")
+        print(f"  [4c] Post-clean (local: top {cap} titles per company)...")
         print(f"       → {len(final)} kept, {dropped} dropped")
     else:
         print(f"  [4c] Post-clean...", flush=True)
@@ -1298,9 +1357,10 @@ def quality_check(contacts, intent, args):
     # 5b: Triple-layer dedup (email → domain → global)
     print(f"  [5b] Dedup...", flush=True)
     try:
+        from ops_config import DM_CAP_MAX
         deduped = deduplicate(contacts, V2Config(
             client_name=intent.get("niche", ""),
-            max_contacts_per_company=2,
+            max_contacts_per_company=DM_CAP_MAX,
             output_dir=intent["output_dir"],
         ))
         print(f"       → {len(deduped)} after dedup ({len(contacts) - len(deduped)} dupes)")
@@ -1367,6 +1427,14 @@ def export_results(contacts, intent, args):
                 "custom3": f"{c.get('city', '')} {c.get('state', '')}".strip(),
             })
 
+    # Provider draft plan is a local file. Smartlead is not called here.
+    try:
+        from provider_campaign_split import write_draft_plan
+        plan = write_draft_plan(contacts, outdir, client=client, target=niche_slug or niche)
+        print(f"  draft campaigns:   {len(plan['plans'])} provider file(s), status DRAFTED, not created")
+    except Exception as e:
+        print(f"  draft plan skipped: {e}")
+
     # Save to master DB
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -1411,6 +1479,13 @@ def export_results(contacts, intent, args):
                      c.get("source", "forge"), niche_slug, client,
                      mv_value, "new", now_iso, now_iso))
         added += 1
+
+    try:
+        from master_db import ensure_schema, sync_contact_ops
+        ensure_schema(conn)
+        sync_contact_ops(conn, contacts)
+    except Exception as e:
+        print(f"  ops sync skipped: {e}")
 
     # Enrichment analytics logging
     # Cost is computed from _RUN_STATS (populated by blitz_enrich + forge cascade).
@@ -2073,6 +2148,11 @@ def main():
                          "output is bulk-classified by Kimi before enrichment to reject obvious "
                          "non-ICP companies — saves 30-40%% on enrichment credits. Disable if "
                          "Kimi is rejecting valid companies or you want raw discovery.")
+    ap.add_argument("--dm-cap", type=int, default=0,
+                    help="Decision makers to keep per company. 0 uses FORGE_DM_CAP (default 5). "
+                         "Working range is 3 to 5.")
+    ap.add_argument("--dm-segment", default="",
+                    help="Prefer this title segment when capping contacts: owner, operations, or finance.")
     args = ap.parse_args()
 
     # --log: tee stdout/stderr to file
@@ -2171,6 +2251,7 @@ def main():
         # Skip straight to Phase 4
         contacts = clean_and_verify(contacts, intent, cache, args)
         contacts = quality_check(contacts, intent, args)
+        contacts = _apply_decision_makers(contacts, args)
         contacts = smartlead_dedup(contacts)
         added, outdir = export_results(contacts, intent, args)
 
@@ -2336,6 +2417,8 @@ def main():
     else:
         contacts = quality_check(contacts, intent, args)
         save_step(outdir, "phase_5", contacts)
+
+    contacts = _apply_decision_makers(contacts, args)
 
     # ── Phase 5b: Smartlead campaign dedup ──────────────────────────────────
     contacts = smartlead_dedup(contacts)

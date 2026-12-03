@@ -120,9 +120,12 @@ Skip the log -> quarterly review is impossible. Don't skip the log.
 **Run:**
 
 ```bash
-f autopilot                      # surfaces unhealthy inboxes
+f inbox-rotation --input mailboxes.json   # flag weakest 20 percent, check 1 spare per sender
+f autopilot --rotate            # same report from live mailbox data, still no deletes
 f monitor                        # warmup score + bounce trend per mailbox
 ```
+
+The rotation script only flags and reports. Retiring an inbox stays a manual step in the UI.
 
 **Review:**
 - Any inboxes with reputation "bad"?
